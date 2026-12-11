@@ -1429,18 +1429,29 @@ async function downloadReportesReport(initialView) {
   if (!reportesWeeks) return;
   const btn = el('reportesDownloadBtn');
   const originalText = btn.textContent;
+  const errBanner = el('reportesErrorBanner');
+  errBanner.classList.add('hidden-block');
   btn.disabled = true; btn.textContent = 'Generando…';
   try {
+    // Sin .catch() a un respaldo viejo: si alguna de estas falla, es mejor
+    // que la descarga falle con un aviso claro que entregar un informe que
+    // "parece" generado pero le falta lo más reciente (ver caso real: PDF de
+    // Horas Extras recién cargado que no aparecía en el informe descargado,
+    // porque un fallo de red puntual caía en el respaldo en memoria —
+    // posiblemente de antes de la carga — sin que se notara).
     const [{ weeks }, diasResult, presResult, movResult, horasResult] = await Promise.all([
       balanceApi.getAllWeeks(),
-      ventasApi.getAllDias().catch(() => ({ dias: ventasAllDias || [] })),
-      ventasApi.getPresupuestos().catch(() => ({ presupuestos: ventasPresupuestos || [] })),
-      movimientosApi.getAllWeeks().catch(() => ({ weeks: movHistWeeks || [] })),
-      horasExtrasApi.getAllDias().catch(() => ({ dias: horasExtrasAllDias || [] }))
+      ventasApi.getAllDias(),
+      ventasApi.getPresupuestos(),
+      movimientosApi.getAllWeeks(),
+      horasExtrasApi.getAllDias()
     ]);
     reportesWeeks = weeks || reportesWeeks;
     const html = buildBalanceReportHtml(reportesWeeks, diasResult.dias || [], presResult.presupuestos || [], movResult.weeks || [], horasResult.dias || [], chartJsRawSource, { initialView: typeof initialView === 'string' ? initialView : reportesSubView, appBuild: APP_BUILD });
     downloadBlob(html, stampName('reportes_brangus'), 'text/html');
+  } catch (err) {
+    errBanner.classList.remove('hidden-block');
+    errBanner.innerHTML = '⚠ No se pudo generar el informe con los datos más recientes del servidor (' + escapeHtml(err.message) + '). Vuelve a intentarlo — así se evita descargar un informe incompleto.';
   } finally {
     btn.disabled = false; btn.textContent = originalText;
   }
@@ -3038,12 +3049,20 @@ async function downloadHorasPlantaReport() {
   if (!horasPlantaAllDias) return;
   const btn = el('horasPlantaDownloadBtn');
   const originalText = btn.textContent;
+  const errBanner = el('horasPlantaReportesErrorBanner');
+  errBanner.classList.add('hidden-block');
   btn.disabled = true; btn.textContent = 'Generando…';
   try {
-    const { dias } = await horasExtrasPlantaApi.getAllDias().catch(() => ({ dias: horasPlantaAllDias || [] }));
+    // Sin .catch() a un respaldo viejo — ver el mismo comentario en
+    // downloadReportesReport: mejor que falle con un aviso claro que
+    // entregar un informe que le falte lo más reciente sin que se note.
+    const { dias } = await horasExtrasPlantaApi.getAllDias();
     horasPlantaAllDias = dias || horasPlantaAllDias;
     const html = buildHorasExtrasPlantaReportHtml(horasPlantaAllDias, chartJsRawSource, { appBuild: APP_BUILD });
     downloadBlob(html, stampName('informe_he_planta'), 'text/html');
+  } catch (err) {
+    errBanner.classList.remove('hidden-block');
+    errBanner.innerHTML = '⚠ No se pudo generar el informe con los datos más recientes del servidor (' + escapeHtml(err.message) + '). Vuelve a intentarlo — así se evita descargar un informe incompleto.';
   } finally {
     btn.disabled = false; btn.textContent = originalText;
   }
