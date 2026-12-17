@@ -54,7 +54,7 @@ import * as auditoriasApi from './auditorias/auditoriasApi.js';
 import { aggregateByPeriod as aggregateAudByPeriod, combineBlockPct } from './auditorias/auditoriasDashboardData.js';
 import { buildAuditoriasReportHtml } from './export/auditoriasHtmlReportExport.js';
 
-import { parseVentasDiariasFile, guessSedeFromVentasRows, matchKnownSede } from './core/ventasFileParse.js';
+import { parseVentasDiariasSections, guessSedeFromVentasRows, matchKnownSede } from './core/ventasFileParse.js';
 import { parsePresupuestoFile } from './core/presupuestoFileParse.js';
 import * as ventasApi from './ventas/ventasApi.js';
 import { aggregateByPeriod as aggregateVentByPeriod, computeProjection, periodLabel as ventaMonthLabel } from './ventas/ventasDashboardData.js';
@@ -2191,8 +2191,8 @@ function createVentUploader(ids, onSaved) {
           const wb = XLSX.read(new Uint8Array(ev.target.result), { type: 'array' });
           const ws = wb.Sheets[wb.SheetNames[0]];
           const rows = XLSX.utils.sheet_to_json(ws, { header: 1, defval: '', raw: true });
-          const parsed = parseVentasDiariasFile(rows);
-          if (!parsed) {
+          const sections = parseVentasDiariasSections(rows);
+          if (!sections) {
             entries.push({ fileName: file.name, error: 'No se encontró la fila de encabezado ("Fecha"/"Valor Venta" o "Fecha"/"Venta neta") — debe ser el reporte "Ventas Netas Por Dia" de Tecnocarnes, o el nuevo formato "Venta neta por día".' });
           } else {
             const names = await knownSedeNames();
@@ -2202,7 +2202,25 @@ function createVentUploader(ids, onSaved) {
             // (ej. "DECEPAZ 14-20 SEPTIEMBRE.xls") — si coincide con una sede
             // ya conocida se usa esa, en vez de guardar el nombre sucio tal cual.
             const guessedFromName = matchKnownSede(rawGuessFromName, names) || rawGuessFromName;
-            entries.push({ fileName: file.name, sedeName: guessedFromContent || guessedFromName || '', parsed });
+            // Caso normal: una sola tanda -> mismo comportamiento de siempre.
+            // Caso real (casona.xls, dic/2026): el archivo trae MÁS de una
+            // tanda (dos centros de costo en un solo reporte, ej. "CASONA" y
+            // "PLANTA DE PROCESADOS") — antes se mezclaban en un solo arreglo
+            // con fechas duplicadas, lo que Postgres rechazaba al guardar (ON
+            // CONFLICT no puede afectar la misma fila 2 veces). Ahora cada
+            // tanda se muestra como su propia fila, con su propio nombre de
+            // sede editable — el usuario decide si la segunda tanda es una
+            // sede real a guardar o si no aplica y la quita con "Quitar".
+            sections.forEach((section, i) => {
+              const sedeName = i === 0
+                ? (guessedFromContent || guessedFromName || '')
+                : (matchKnownSede(section.nombre, names) || section.nombre || '');
+              entries.push({
+                fileName: sections.length > 1 ? `${file.name} (${section.nombre || 'sección ' + (i + 1)})` : file.name,
+                sedeName,
+                parsed: { dias: section.dias, warnings: section.warnings }
+              });
+            });
           }
         } catch (err) {
           entries.push({ fileName: file.name, error: 'No se pudo leer el archivo: ' + err.message });

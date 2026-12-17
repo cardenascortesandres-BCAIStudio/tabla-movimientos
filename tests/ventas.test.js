@@ -1,7 +1,7 @@
 // Suite de regresión para el módulo de Ventas: parseo del archivo "Ventas
 // Netas Por Dia" y agregación día/semana/mes/año.
 import { describe, it, expect } from 'vitest';
-import { parseVentasDiariasFile, guessSedeFromVentasRows, matchKnownSede } from '../src/core/ventasFileParse.js';
+import { parseVentasDiariasFile, parseVentasDiariasSections, guessSedeFromVentasRows, matchKnownSede } from '../src/core/ventasFileParse.js';
 import { parsePresupuestoFile } from '../src/core/presupuestoFileParse.js';
 import { aggregateByPeriod, periodKeyFor, periodLabel, weekRangeLabel, computeProjection, findBestPeriod } from '../src/ventas/ventasDashboardData.js';
 
@@ -110,6 +110,61 @@ describe('ventasFileParse — formato nuevo "Venta neta por día"', () => {
 
   it('reconoce la sede por el nombre suelto antes del encabezado', () => {
     expect(guessSedeFromVentasRows(buildFixtureRows(), ['Chiminangos', 'Alameda'])).toBe('Chiminangos');
+  });
+});
+
+// Caso real (casona.xls, dic/2026): un mismo reporte de Tecnocarnes puede
+// traer MÁS de un centro de costo ("11,CASONA" y más abajo "14,PLANTA DE
+// PROCESADOS") — antes se mezclaban en un solo arreglo de días, duplicando
+// la fecha donde ambas tandas se solapan, lo que Postgres rechazaba al
+// guardar (ON CONFLICT no puede afectar la misma fila 2 veces en el mismo
+// INSERT). parseVentasDiariasSections debe partirlas, no fusionarlas.
+describe('ventasFileParse#parseVentasDiariasSections — archivo con más de un centro de costo', () => {
+  function buildFixtureRows() {
+    return [
+      ['', '', '', '', '', '', ''],
+      ['Fecha', 'Kilos', 'Unidades', 'Descuento', 'Nro Clientes', '', 'Valor Venta'],
+      ['11', 'CASONA', '', '', '', '', ''],
+      ['07/12/2026', 100, 50, 0, 20, '', 1000000],
+      ['08/12/2026', 110, 55, 0, 22, '', 1100000],
+      ['', 210, 105, 0, 42, '', 2100000], // subtotal mensual de CASONA -> se ignora
+      ['14', 'PLANTA DE PROCESADOS', '', '', '', '', ''],
+      ['07/12/2026', 0, 1, 0, 1, '', 3361.34], // misma fecha, OTRO centro de costo
+      ['', 0, 1, 0, 1, '', 3361.34], // subtotal mensual de PLANTA DE PROCESADOS -> se ignora
+      ['Grand Total:', 210, 106, 0, 43, '', 2103361.34],
+    ];
+  }
+
+  it('parte el archivo en una tanda por centro de costo, cada una con su nombre', () => {
+    const sections = parseVentasDiariasSections(buildFixtureRows());
+    expect(sections).toEqual([
+      { nombre: 'CASONA', warnings: [], dias: [
+        { fecha: '2026-12-07', kilos: 100, unidades: 50, descuento: 0, nroClientes: 20, valorVenta: 1000000 },
+        { fecha: '2026-12-08', kilos: 110, unidades: 55, descuento: 0, nroClientes: 22, valorVenta: 1100000 },
+      ] },
+      { nombre: 'PLANTA DE PROCESADOS', warnings: [], dias: [
+        { fecha: '2026-12-07', kilos: 0, unidades: 1, descuento: 0, nroClientes: 1, valorVenta: 3361.34 },
+      ] },
+    ]);
+  });
+
+  it('parseVentasDiariasFile (compatibilidad) devuelve solo la primera tanda, sin la fecha duplicada', () => {
+    const result = parseVentasDiariasFile(buildFixtureRows());
+    expect(result.dias).toEqual([
+      { fecha: '2026-12-07', kilos: 100, unidades: 50, descuento: 0, nroClientes: 20, valorVenta: 1000000 },
+      { fecha: '2026-12-08', kilos: 110, unidades: 55, descuento: 0, nroClientes: 22, valorVenta: 1100000 },
+    ]);
+  });
+
+  it('un archivo normal (una sola sede) sigue devolviendo una sola tanda', () => {
+    const rows = [
+      ['Fecha', 'Kilos', 'Unidades', 'Descuento', 'Nro Clientes', '', 'Valor Venta'],
+      ['3', 'ALAMEDA', '', '', '', '', ''],
+      ['02/01/2025', 100, 50, 0, 20, '', 1000000],
+    ];
+    const sections = parseVentasDiariasSections(rows);
+    expect(sections.length).toBe(1);
+    expect(sections[0].nombre).toBe('ALAMEDA');
   });
 });
 

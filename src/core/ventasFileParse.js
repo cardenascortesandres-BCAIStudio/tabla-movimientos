@@ -82,6 +82,32 @@ function parseFechaCell(v) {
   return dt.toISOString().slice(0, 10);
 }
 
+// Un archivo de Tecnocarnes trae, justo debajo del encabezado y antes de
+// cada tanda de datos, una fila "<código interno>,<NOMBRE DE SEDE>" (ej.
+// "3,ALAMEDA") — normalmente aparece una sola vez (un archivo = una sede).
+// Caso real (casona.xls, dic/2026): el mismo archivo trae DOS tandas,
+// "11,CASONA" y más abajo "14,PLANTA DE PROCESADOS" — un solo reporte
+// combinando dos centros de costo. Antes esto se trataba igual que el
+// "marcador de mes suelto" (fila sin fecha válida -> se ignora) y las dos
+// tandas se mezclaban en un solo arreglo, duplicando la fecha donde ambas
+// tandas se solapan — eso hacía que Postgres rechazara el guardado completo
+// (ON CONFLICT no puede afectar la misma fila dos veces en el mismo INSERT).
+// Se detectan estas filas para partir el archivo en tandas (`sections`),
+// cada una con su propio nombre, en vez de fusionarlas.
+function isLooseCodeCell(v) {
+  if (v == null || v === '') return false;
+  return /^\d{1,3}$/.test(String(v).trim());
+}
+
+function findSectionNameInRow(row) {
+  for (const cell of row) {
+    if (cell == null || cell === '') continue;
+    const s = String(cell).trim();
+    if (s.length >= 3 && !/^\d+$/.test(s) && /[A-Za-zÁÉÍÓÚÑáéíóúñ]/.test(s)) return s;
+  }
+  return null;
+}
+
 function numOrNull(v) {
   if (typeof v === 'number') return v;
   if (v == null || v === '') return null;
@@ -122,15 +148,20 @@ export function guessSedeFromVentasRows(rows, knownSedeNames) {
   return null;
 }
 
-// Parsea el archivo completo a filas diarias { fecha, kilos, unidades, descuento, nroClientes, valorVenta }.
-// No agrega nada (ni recalcula totales): cada fila es tal como viene en el archivo.
-export function parseVentasDiariasFile(rows) {
+// Parsea el archivo completo, partiéndolo en tandas por sede/centro de
+// costo (ver isLooseCodeCell/findSectionNameInRow arriba) — lo normal es UNA
+// sola tanda (`sections.length === 1`, con o sin nombre detectado), pero un
+// mismo archivo puede traer más de una. Cada tanda: { nombre: string|null,
+// dias: [{ fecha, kilos, unidades, descuento, nroClientes, valorVenta }],
+// warnings }. No agrega nada (ni recalcula totales): cada fila es tal como
+// viene en el archivo.
+export function parseVentasDiariasSections(rows) {
   const headerInfo = detectVentasHeaderRow(rows);
   if (!headerInfo) return null;
   const { headerRowIndex, colFecha, colKilos, colUnidades, colDescuento, colClientes, colValor } = headerInfo;
 
-  const dias = [];
-  const warnings = [];
+  const sections = [];
+  let current = { nombre: null, dias: [], warnings: [] };
   for (let r = headerRowIndex + 1; r < rows.length; r++) {
     const row = rows[r] || [];
     const fechaCell = row[colFecha];
@@ -142,12 +173,24 @@ export function parseVentasDiariasFile(rows) {
     if (fechaCellTxt.startsWith('GRAND TOTAL') || fechaCellTxt === 'TOTAL') break;
 
     const fecha = parseFechaCell(fechaCell);
-    if (!fecha) continue; // subtotal mensual, marcador de mes suelto, o fila en blanco
+    if (!fecha) {
+      if (isLooseCodeCell(fechaCell)) {
+        const nombre = findSectionNameInRow(row);
+        if (nombre) {
+          // Primer marcador antes de cualquier dato: solo nombra la tanda
+          // implícita en curso. Un marcador posterior, con datos ya
+          // acumulados: cierra la tanda actual y abre una nueva.
+          if (current.dias.length) { sections.push(current); current = { nombre, dias: [], warnings: [] }; }
+          else current.nombre = nombre;
+        }
+      }
+      continue; // subtotal mensual, marcador sin nombre, o fila en blanco
+    }
 
     const valorVenta = numOrNull(row[colValor]);
-    if (valorVenta == null) { warnings.push(`Fila con fecha ${fecha} sin Valor Venta numérico — se omite.`); continue; }
+    if (valorVenta == null) { current.warnings.push(`Fila con fecha ${fecha} sin Valor Venta numérico — se omite.`); continue; }
 
-    dias.push({
+    current.dias.push({
       fecha,
       kilos: colKilos != null ? numOrNull(row[colKilos]) : null,
       unidades: colUnidades != null ? numOrNull(row[colUnidades]) : null,
@@ -156,7 +199,20 @@ export function parseVentasDiariasFile(rows) {
       valorVenta
     });
   }
+  if (current.dias.length) sections.push(current);
 
-  if (!dias.length) return null;
+  if (!sections.length) return null;
+  return sections;
+}
+
+// Compatibilidad con el uso de siempre (un archivo = una sede): devuelve
+// solo la primera tanda. Para archivos con una sola tanda (el caso normal)
+// es exactamente el mismo resultado de antes; createVentUploader (src/main.js)
+// usa parseVentasDiariasSections directamente para poder mostrar/guardar
+// cada tanda por separado cuando un archivo trae más de una.
+export function parseVentasDiariasFile(rows) {
+  const sections = parseVentasDiariasSections(rows);
+  if (!sections) return null;
+  const { dias, warnings } = sections[0];
   return { dias, warnings };
 }
