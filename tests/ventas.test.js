@@ -76,6 +76,43 @@ describe('ventasFileParse', () => {
   });
 });
 
+// Formato nuevo "Venta neta por día" (caso real: Chiminangos, dic/2026,
+// C:\Users\Supervisor_Puntos\Desktop\BRANGUS\VENTAS\DICIEMBRE\07-13\chiminangos.xlsx)
+// — columnas siempre contiguas A-F (sin columnas espaciadoras), encabezado
+// con otro vocabulario ("Descuentos"/"Facturas"/"Venta neta"), fecha ISO
+// (YYYY-MM-DD) y cierre "Total" en vez de "Grand Total:". Algunas sedes van
+// a ir migrando a este formato de a poco, así que debe convivir con el de
+// Tecnocarnes de siempre, no reemplazarlo.
+describe('ventasFileParse — formato nuevo "Venta neta por día"', () => {
+  function buildFixtureRows() {
+    return [
+      ['Venta neta por día'],
+      ['Generado: 2026-12-17 08:43:10'],
+      ['Período: 2026-11-30 a 2026-12-13'],
+      ['Sedes: Chiminangos'],
+      [],
+      ['Chiminangos'],
+      ['Fecha', 'Kilos', 'Unidades', 'Descuentos', 'Facturas', 'Venta neta'],
+      ['2026-11-30', 110.004, 56.002, 0, 83, 1800000.5],
+      ['2026-12-01', 120.5, 60.1, 0, 90, 1900000.25],
+      ['Total', 230.504, 116.102, 0, 173, 3700000.75],
+    ];
+  }
+
+  it('parsea fechas ISO (YYYY-MM-DD) y el vocabulario nuevo de encabezado', () => {
+    const result = parseVentasDiariasFile(buildFixtureRows());
+    expect(result).not.toBeNull();
+    expect(result.dias).toEqual([
+      { fecha: '2026-11-30', kilos: 110.004, unidades: 56.002, descuento: 0, nroClientes: 83, valorVenta: 1800000.5 },
+      { fecha: '2026-12-01', kilos: 120.5, unidades: 60.1, descuento: 0, nroClientes: 90, valorVenta: 1900000.25 },
+    ]);
+  });
+
+  it('reconoce la sede por el nombre suelto antes del encabezado', () => {
+    expect(guessSedeFromVentasRows(buildFixtureRows(), ['Chiminangos', 'Alameda'])).toBe('Chiminangos');
+  });
+});
+
 describe('ventasFileParse#matchKnownSede', () => {
   it('reconoce un nombre de archivo con el rango de fechas pegado', () => {
     expect(matchKnownSede('DECEPAZ 14-20 SEPTIEMBRE', ['Decepaz', 'Jamundí'])).toBe('Decepaz');

@@ -2193,7 +2193,7 @@ function createVentUploader(ids, onSaved) {
           const rows = XLSX.utils.sheet_to_json(ws, { header: 1, defval: '', raw: true });
           const parsed = parseVentasDiariasFile(rows);
           if (!parsed) {
-            entries.push({ fileName: file.name, error: 'No se encontró la fila de encabezado ("Fecha"/"Valor Venta") — debe ser el reporte "Ventas Netas Por Dia" de Tecnocarnes.' });
+            entries.push({ fileName: file.name, error: 'No se encontró la fila de encabezado ("Fecha"/"Valor Venta" o "Fecha"/"Venta neta") — debe ser el reporte "Ventas Netas Por Dia" de Tecnocarnes, o el nuevo formato "Venta neta por día".' });
           } else {
             const names = await knownSedeNames();
             const guessedFromContent = guessSedeFromVentasRows(rows, names);

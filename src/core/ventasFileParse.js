@@ -1,21 +1,45 @@
-// Parseo del reporte "Ventas Netas Por Dia" (crudo de Tecnocarnes, uno por
-// sede). El archivo trae SIEMPRE el historial completo desde que existe la
-// sede hasta el día de la descarga (no es un archivo "de un solo día") — por
-// eso la carga en la plataforma siempre hace upsert por (sede, fecha), nunca
-// un insert ciego: volver a subir el mismo archivo al día siguiente es
+// Parseo del reporte de ventas diarias — dos formatos reales conviven hoy:
+// 1) "Ventas Netas Por Dia" (crudo de Tecnocarnes, el de siempre, .xls).
+// 2) "Venta neta por día" (formato nuevo al que algunas sedes están
+//    migrando de a poco — empezó Chiminangos, dic/2026 — .xlsx, mismo dato
+//    de fondo pero encabezados/fechas distintos, ver abajo). Ambos se
+//    detectan por texto (nunca por posición fija ni por extensión), así que
+//    conviven sin que el usuario tenga que avisar cuál es cuál.
+// El archivo trae SIEMPRE el historial completo desde que existe la sede
+// hasta el día de la descarga (no es un archivo "de un solo día") — por eso
+// la carga en la plataforma siempre hace upsert por (sede, fecha), nunca un
+// insert ciego: volver a subir el mismo archivo al día siguiente es
 // exactamente el flujo esperado (ver server/routes/ventas.js).
 //
-// Estructura real (columna "Nro Clientes"/"Valor Venta" cambia de posición
-// entre sedes — se detecta por texto, igual que el resto de este proyecto):
+// Formato 1 (columna "Nro Clientes"/"Valor Venta" cambia de posición entre
+// sedes — se detecta por texto):
 //   fila de encabezado: "Fecha","Kilos","Unidades","Descuento","Nro Clientes",("",)"Valor Venta"
 //   filas de dato: "DD/MM/YYYY", kilos, unidades, descuento, nroClientes, (vacío), valorVenta
 //   filas de subtotal mensual: Fecha en blanco, resto numérico -> se ignoran
 //   marcador de mes suelto (ej. "11"): Fecha no es una fecha válida -> se ignora
 //   "Grand Total:" -> fin de los datos, todo lo de después (pie de página) se ignora
+//
+// Formato 2 (columnas siempre contiguas A-F, sin columnas espaciadoras):
+//   fila de encabezado: "Fecha","Kilos","Unidades","Descuentos","Facturas","Venta neta"
+//     ("Facturas" ocupa el mismo rol que "Nro Clientes" — cuenta de
+//     transacciones del día, no necesariamente el mismo concepto exacto,
+//     pero es lo más cercano que trae este formato y es solo un dato de
+//     referencia, no entra en ningún cálculo de la plataforma)
+//   filas de dato: "YYYY-MM-DD" (ISO), kilos, unidades, descuento, facturas, ventaNeta
+//   "Total" -> fin de los datos (sin pie de página después, pero por las dudas se corta igual)
 
 import { normText } from './normalize.js';
 
-const HEADER_WORDS = { fecha: 'FECHA', kilos: 'KILOS', unidades: 'UNIDADES', descuento: 'DESCUENTO', clientes: 'NRO CLIENTES', valor: 'VALOR VENTA' };
+// Cada rol admite más de una palabra de encabezado real — así entran los dos
+// formatos sin tener que saber de antemano cuál trajo el archivo.
+const HEADER_ALIASES = {
+  fecha: ['FECHA'],
+  kilos: ['KILOS'],
+  unidades: ['UNIDADES'],
+  descuento: ['DESCUENTO', 'DESCUENTOS'],
+  clientes: ['NRO CLIENTES', 'FACTURAS'],
+  valor: ['VALOR VENTA', 'VENTA NETA']
+};
 
 export function detectVentasHeaderRow(rows, maxScan = 30) {
   const limit = Math.min(rows.length, maxScan);
@@ -25,12 +49,12 @@ export function detectVentasHeaderRow(rows, maxScan = 30) {
     for (let c = 0; c < row.length; c++) {
       const h = normText(row[c]);
       if (!h) continue;
-      if (colFecha === -1 && h === HEADER_WORDS.fecha) colFecha = c;
-      if (colKilos === -1 && h === HEADER_WORDS.kilos) colKilos = c;
-      if (colUnidades === -1 && h === HEADER_WORDS.unidades) colUnidades = c;
-      if (colDescuento === -1 && h === HEADER_WORDS.descuento) colDescuento = c;
-      if (colClientes === -1 && h === HEADER_WORDS.clientes) colClientes = c;
-      if (colValor === -1 && h === HEADER_WORDS.valor) colValor = c;
+      if (colFecha === -1 && HEADER_ALIASES.fecha.includes(h)) colFecha = c;
+      if (colKilos === -1 && HEADER_ALIASES.kilos.includes(h)) colKilos = c;
+      if (colUnidades === -1 && HEADER_ALIASES.unidades.includes(h)) colUnidades = c;
+      if (colDescuento === -1 && HEADER_ALIASES.descuento.includes(h)) colDescuento = c;
+      if (colClientes === -1 && HEADER_ALIASES.clientes.includes(h)) colClientes = c;
+      if (colValor === -1 && HEADER_ALIASES.valor.includes(h)) colValor = c;
     }
     if (colFecha !== -1 && colValor !== -1) {
       return { headerRowIndex: r, colFecha, colKilos, colUnidades, colDescuento, colClientes, colValor };
@@ -39,14 +63,20 @@ export function detectVentasHeaderRow(rows, maxScan = 30) {
   return null;
 }
 
-const DATE_RE = /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/;
+const DATE_RE = /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/; // formato 1: DD/MM/YYYY
+const ISO_DATE_RE = /^(\d{4})-(\d{1,2})-(\d{1,2})$/; // formato 2: YYYY-MM-DD
 
 function parseFechaCell(v) {
   if (v == null || v === '') return null;
   const s = String(v).trim();
-  const m = s.match(DATE_RE);
-  if (!m) return null;
-  const day = parseInt(m[1], 10), month = parseInt(m[2], 10), year = parseInt(m[3], 10);
+  let day, month, year;
+  const m1 = s.match(DATE_RE);
+  if (m1) { day = parseInt(m1[1], 10); month = parseInt(m1[2], 10); year = parseInt(m1[3], 10); }
+  else {
+    const m2 = s.match(ISO_DATE_RE);
+    if (!m2) return null;
+    year = parseInt(m2[1], 10); month = parseInt(m2[2], 10); day = parseInt(m2[3], 10);
+  }
   const dt = new Date(Date.UTC(year, month - 1, day));
   if (dt.getUTCFullYear() !== year || dt.getUTCMonth() !== month - 1 || dt.getUTCDate() !== day) return null;
   return dt.toISOString().slice(0, 10);
@@ -104,7 +134,12 @@ export function parseVentasDiariasFile(rows) {
   for (let r = headerRowIndex + 1; r < rows.length; r++) {
     const row = rows[r] || [];
     const fechaCell = row[colFecha];
-    if (fechaCell != null && normText(fechaCell).startsWith('GRAND TOTAL')) break;
+    const fechaCellTxt = fechaCell != null ? normText(fechaCell) : '';
+    // "Grand Total:" (formato 1) o "Total" (formato 2) — ambos cierran los
+    // datos; en la práctica el texto tampoco pasaría parseFechaCell, pero se
+    // corta explícito por si algún formato trajera filas de pie de página
+    // después que sí parecieran fecha.
+    if (fechaCellTxt.startsWith('GRAND TOTAL') || fechaCellTxt === 'TOTAL') break;
 
     const fecha = parseFechaCell(fechaCell);
     if (!fecha) continue; // subtotal mensual, marcador de mes suelto, o fila en blanco
